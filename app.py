@@ -12,10 +12,10 @@ import urllib3
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-st.set_page_config(page_title="PSX Live Signal Alerts", layout="centered")
+st.set_page_config(page_title="PSX Live & Historical Signal Alerts", layout="centered")
 
-st.title("PSX Live Signal Alerts")
-st.caption("Silent background analysis of candles, liquidity, volume & fundamentals — showing only clear signals.")
+st.title("PSX Live & Past Session Signals")
+st.caption("Analyzes live intraday charts, past EOD sessions, liquidity sweeps, volume & fundamentals.")
 
 PKT = ZoneInfo("Asia/Karachi")
 
@@ -26,19 +26,19 @@ def get_market_status():
     current_time = now_pkt.time()
 
     if weekday >= 5:
-        return False, "Market Closed (Weekend) — Showing signals from the last trading session."
+        return False, "Market Closed (Weekend) — Showing signals from past trading sessions."
 
     if weekday == 4:
         morning = time(9, 15) <= current_time <= time(12, 0)
         afternoon = time(14, 30) <= current_time <= time(16, 30)
         if morning or afternoon:
-            return True, "Market Open (Friday Session)"
-        return False, "Market Closed (Friday Break / After Hours) — Showing last session data."
+            return True, "Market Open (Friday Live Session)"
+        return False, "Market Closed (Friday Break / After Hours) — Showing past session data."
 
     if time(9, 15) <= current_time <= time(15, 30):
         return True, "Market Open (Live Trading)"
 
-    return False, "Market Closed (After Hours) — Showing signals from the last trading session."
+    return False, "Market Closed (After Hours) — Showing signals from past trading sessions."
 
 
 is_open, status_msg = get_market_status()
@@ -47,7 +47,17 @@ if is_open:
 else:
     st.warning(f"🔴 {status_msg}")
 
-auto_scan = st.toggle("Start Live Auto-Alerts (Every 30 Seconds)", value=False)
+col1, col2 = st.columns(2)
+with col1:
+    scan_mode = st.selectbox(
+        "Analysis Mode",
+        ["Live / Last Session (Intraday)", "Past Sessions (Historical EOD Charts)"],
+        index=0 if is_open else 1,
+    )
+with col2:
+    lookback_days = st.slider("Past Sessions to Check (Days)", min_value=5, max_value=30, value=10)
+
+auto_scan = st.toggle("Start Live Auto-Alerts (Every 30 Seconds)", value=False, disabled=(not is_open))
 
 if "alerted_signals" not in st.session_state:
     st.session_state.alerted_signals = set()
@@ -99,7 +109,6 @@ def normalize_market_df(df):
 
 
 def fetch_market_data():
-    """Tries PSX Data Portal first, then automatically falls back to Investify.pk."""
     sources = [
         ("PSX Data Portal", "https://psx.com.pk"),
         ("Investify.pk", "https://investify.pk"),
@@ -135,7 +144,79 @@ def check_fundamentals_safe(symbol):
     return True
 
 
-def analyze_stock_silently(row):
+def analyze_past_eod_sessions(row, days):
+    """Analyzes historical daily candles over past N trading sessions."""
+    sym = str(row["SYMBOL"]).strip().split()[0]
+    curr = row["CURRENT"]
+    vol = int(row["VOLUME"])
+
+    try:
+        eod_url = f"https://psx.com.pk{sym}"
+        res = requests.get(eod_url, headers=HEADERS, timeout=10, verify=False).json()
+        records = res.get("data", [])
+        if not records or len(records) < days + 2:
+            return None
+
+        # PSX EOD format: [timestamp, open, high, low, close, volume] or [timestamp, close, volume]
+        if len(records[0]) >= 6:
+            df_eod = pd.DataFrame(records, columns=["time", "open", "high", "low", "close", "vol"])
+        else:
+            df_eod = pd.DataFrame(records, columns=["time", "close", "vol"])
+            df_eod["open"] = df_eod["close"]
+            df_eod["high"] = df_eod["close"]
+            df_eod["low"] = df_eod["close"]
+
+        df_eod = df_eod.iloc[::-1].reset_index(drop=True)
+        recent = df_eod.tail(days).reset_index(drop=True)
+
+        last_row = recent.iloc[-1]
+        prev_sessions = recent.iloc[:-1]
+        last_date = pd.to_datetime(last_row["time"], unit="s", utc=True).tz_convert("Asia/Karachi").strftime("%d %b %Y")
+
+        last_close = float(last_row["close"])
+        last_low = float(last_row["low"])
+        prev_high = float(prev_sessions["high"].max())
+        prev_low = float(prev_sessions["low"].min())
+        avg_vol = float(prev_sessions["vol"].mean())
+        period_start_close = float(recent.iloc[0]["close"])
+        period_change = ((last_close - period_start_close) / period_start_close * 100) if period_start_close else 0.0
+
+        signal_label = None
+        priority = 0
+
+        if last_low < prev_low and last_close > prev_low:
+            signal_label = f"Multi-Session Liquidity Sweep ({days}D Low Reclaimed)"
+            priority = 4
+        elif last_close > prev_high and float(last_row["vol"]) >= avg_vol * 1.2:
+            signal_label = f"Multi-Session Breakout (Above {days}D High)"
+            priority = 3
+        elif last_close >= prev_high * 0.985 and period_change > 3.0:
+            signal_label = f"Testing {days}-Session Resistance (Bullish)"
+            priority = 2
+        elif period_change >= 8.0 and float(last_row["vol"]) > avg_vol:
+            signal_label = f"Strong {days}-Session Uptrend (+{round(period_change, 1)}%)"
+            priority = 1
+
+        if not signal_label:
+            return None
+
+        if not check_fundamentals_safe(sym):
+            return None
+
+        return {
+            "Stock": sym,
+            "Price": round(last_close, 2),
+            "Change (%)": round(period_change, 2),
+            "Signal": signal_label,
+            "Session Date": last_date,
+            "Priority": priority,
+            "Volume": vol,
+        }
+    except Exception:
+        return None
+
+
+def analyze_intraday_session(row):
     sym = str(row["SYMBOL"]).strip().split()[0]
     curr = row["CURRENT"]
     ldcp = row.get("LDCP", np.nan)
@@ -152,7 +233,6 @@ def analyze_stock_silently(row):
     upper_cap = max(ldcp * 1.10, ldcp + 1.0)
     lower_cap = min(ldcp * 0.90, ldcp - 1.0)
 
-    # Try detailed 5-min intraday candles from PSX Data Portal
     try:
         intra_url = f"https://psx.com.pk{sym}"
         res = requests.get(intra_url, headers=HEADERS, timeout=8, verify=False).json()
@@ -182,86 +262,3 @@ def analyze_stock_silently(row):
                     signal_label = "High Chance of LOWER CAP (Heavy Selling)"
                     priority = 5
                 elif last_candle["low"] < prev_low and curr > prev_low and curr >= vwap:
-                    signal_label = "Liquidity Sweep Completed (Likely to Reverse Up)"
-                    priority = 4
-                elif curr >= prev_high * 0.996 and curr >= vwap and change_pct > 1.0:
-                    signal_label = (
-                        "Breaking Out Above Resistance (Bullish Move)"
-                        if curr > prev_high
-                        else "Close to Breakout (Testing Day High)"
-                    )
-                    priority = 3
-                elif (
-                    candles["high"].iloc[-1] > candles["high"].iloc[-2]
-                    and candles["low"].iloc[-1] > candles["low"].iloc[-2]
-                    and curr > vwap
-                    and change_pct > 1.2
-                ):
-                    signal_label = "Moving Up (Strong Uptrend Structure)"
-                    priority = 2
-
-                if signal_label:
-                    if "LOWER CAP" not in signal_label and not check_fundamentals_safe(sym):
-                        return None
-                    return {
-                        "Stock": sym,
-                        "Price": round(curr, 2),
-                        "Change (%)": round(change_pct, 2),
-                        "Signal": signal_label,
-                        "Session Date": session_date,
-                        "Priority": priority,
-                        "Volume": vol,
-                    }
-                return None
-    except Exception:
-        pass
-
-    # Fallback analysis using Investify / Market Watch daily quotes
-    session_date = datetime.now(PKT).strftime("%d %b %Y")
-    signal_label = None
-    priority = 0
-
-    if curr >= upper_cap * 0.985 or change_pct >= 8.5:
-        signal_label = "High Chance of UPPER CAP (Approaching Lock)"
-        priority = 5
-    elif curr <= lower_cap * 1.015 or change_pct <= -8.5:
-        signal_label = "High Chance of LOWER CAP (Heavy Selling)"
-        priority = 5
-    elif pd.notna(high_p) and high_p > 0 and curr >= high_p * 0.995 and change_pct >= 2.0:
-        signal_label = "Close to Breakout (Holding Near Day High)"
-        priority = 3
-    elif change_pct >= 3.0 and vol >= 500000:
-        signal_label = "Moving Up (Strong Volume Momentum)"
-        priority = 2
-
-    if not signal_label:
-        return None
-
-    return {
-        "Stock": sym,
-        "Price": round(curr, 2),
-        "Change (%)": round(change_pct, 2),
-        "Signal": signal_label,
-        "Session Date": session_date,
-        "Priority": priority,
-        "Volume": vol,
-    }
-
-
-def execute_scan():
-    now_str = datetime.now(PKT).strftime("%I:%M:%S %p PKT")
-    market_open, _ = get_market_status()
-
-    with st.spinner("Fetching PSX & Investify.pk data..."):
-        df, source_used, err = fetch_market_data()
-        if df is None:
-            st.error(f"Could not fetch market data: {err}")
-            return
-
-        st.caption(f"Data Source: **{source_used}**")
-
-        for col in ["LDCP", "OPEN", "HIGH", "LOW", "CURRENT", "VOLUME"]:
-            if col in df.columns:
-                df[col] = pd.to_numeric(df[col].astype(str).str.replace(",", ""), errors="coerce")
-
-
