@@ -262,7 +262,7 @@ def analyze_intraday_session(row):
                     signal_label = "Liquidity Sweep Completed (Likely to Reverse Up)"
                     priority = 4
                 elif curr >= prev_high * 0.996 and curr >= vwap and change_pct > 1.0:
-            if curr > prev_high:
+                if curr > prev_high:
                 signal_label = "Breaking Out Above Resistance (Bullish Move)"
             else:
                 signal_label = "Close to Breakout (Testing Day High)"
