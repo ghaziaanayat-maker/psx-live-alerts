@@ -8,6 +8,9 @@ import pandas as pd
 import requests
 import streamlit as st
 import streamlit.components.v1 as components
+import urllib3
+
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 st.set_page_config(page_title="PSX Live Signal Alerts", layout="centered")
 
@@ -16,18 +19,14 @@ st.caption("Silent background analysis of candles, liquidity, volume & fundament
 
 PKT = ZoneInfo("Asia/Karachi")
 
-
 def get_market_status():
-    """Checks if PSX is currently open based on Pakistan Standard Time."""
     now_pkt = datetime.now(PKT)
-    weekday = now_pkt.weekday()  # 0=Mon, 4=Fri, 5=Sat, 6=Sun
+    weekday = now_pkt.weekday()
     current_time = now_pkt.time()
 
-    # Weekend check (Saturday & Sunday)
     if weekday >= 5:
         return False, "Market Closed (Weekend) — Showing signals from the last trading session."
 
-    # Friday session: 9:15 AM to 12:00 PM & 2:30 PM to 4:30 PM
     if weekday == 4:
         morning = time(9, 15) <= current_time <= time(12, 0)
         afternoon = time(14, 30) <= current_time <= time(16, 30)
@@ -35,12 +34,10 @@ def get_market_status():
             return True, "Market Open (Friday Session)"
         return False, "Market Closed (Friday Break / After Hours) — Showing last session data."
 
-    # Monday to Thursday session: 9:15 AM to 3:30 PM
     if time(9, 15) <= current_time <= time(15, 30):
         return True, "Market Open (Live Trading)"
 
     return False, "Market Closed (After Hours) — Showing signals from the last trading session."
-
 
 is_open, status_msg = get_market_status()
 if is_open:
@@ -53,8 +50,12 @@ auto_scan = st.toggle("Start Live Auto-Alerts (Every 30 Seconds)", value=False)
 if "alerted_signals" not in st.session_state:
     st.session_state.alerted_signals = set()
 
-HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
-
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/json,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Referer": "https://psx.com.pk",
+}
 
 def play_chime():
     js_code = """
@@ -77,12 +78,33 @@ def play_chime():
     """
     components.html(js_code, height=0)
 
+def fetch_market_watch():
+    """Tries primary PSX Data Portal first, then falls back to main PSX Market Summary."""
+    urls = [
+        "https://psx.com.pk",
+        "https://psx.com.pk",
+    ]
+    last_err = ""
+    for url in urls:
+        try:
+            res = requests.get(url, headers=HEADERS, timeout=20, verify=False)
+            if res.status_code == 200:
+                tables = pd.read_html(io.StringIO(res.text))
+                if tables:
+                    df = pd.concat(tables, ignore_index=True)
+                    df.columns = [str(c).strip().upper() for c in df.columns]
+                    if "SCRIP" in df.columns and "SYMBOL" not in df.columns:
+                        df = df.rename(columns={"SCRIP": "SYMBOL", "PRICE": "CURRENT"})
+                    if "SYMBOL" in df.columns and "CURRENT" in df.columns:
+                        return df, None
+        except Exception as e:
+            last_err = str(e)
+    return None, last_err
 
 def check_fundamentals_safe(symbol):
-    """Checks if P/E ratio is within a healthy range from PSX Data Portal."""
     try:
         url = f"https://psx.com.pk{symbol}"
-        res = requests.get(url, headers=HEADERS, timeout=5)
+        res = requests.get(url, headers=HEADERS, timeout=8, verify=False)
         match = re.search(r"P/E Ratio.*?(\d+\.\d+)", res.text, re.S)
         if match:
             pe = float(match.group(1))
@@ -92,18 +114,16 @@ def check_fundamentals_safe(symbol):
         pass
     return True
 
-
 def analyze_stock_silently(row):
-    # Clean symbol name (keeps only primary ticker letters/numbers)
     sym = str(row["SYMBOL"]).strip().split()[0]
     curr = row["CURRENT"]
-    ldcp = row["LDCP"]
+    ldcp = row.get("LDCP", np.nan)
     vol = int(row["VOLUME"])
-    change_pct = row.get("CHANGE (%)", ((curr - ldcp) / ldcp * 100) if ldcp else 0.0)
+    change_pct = row.get("CHANGE (%)", ((curr - ldcp) / ldcp * 100) if pd.notna(ldcp) and ldcp else 0.0)
 
     try:
         intra_url = f"https://psx.com.pk{sym}"
-        res = requests.get(intra_url, headers=HEADERS, timeout=6).json()
+        res = requests.get(intra_url, headers=HEADERS, timeout=10, verify=False).json()
         ticks = res.get("data", [])
         if not ticks or len(ticks) < 80:
             return None
@@ -111,6 +131,10 @@ def analyze_stock_silently(row):
         df_t = pd.DataFrame(ticks, columns=["time", "price", "vol"]).iloc[::-1].reset_index(drop=True)
         prices = df_t["price"].values
         vols = df_t["vol"].values
+
+        if pd.isna(ldcp) or ldcp == 0:
+            ldcp = prices[0]
+            change_pct = ((curr - ldcp) / ldcp) * 100
 
         vwap = np.average(prices, weights=vols) if np.sum(vols) > 0 else np.mean(prices)
 
@@ -124,7 +148,6 @@ def analyze_stock_silently(row):
         prev_high = candles["high"].iloc[:-1].max()
         last_candle = candles.iloc[-1]
 
-        # PSX 10% (or Rs. 1) Circuit Breaker Limits
         upper_cap = max(ldcp * 1.10, ldcp + 1.0)
         lower_cap = min(ldcp * 0.90, ldcp - 1.0)
 
@@ -175,95 +198,64 @@ def analyze_stock_silently(row):
     except Exception:
         return None
 
-
 def execute_scan():
     now_str = datetime.now(PKT).strftime("%I:%M:%S %p PKT")
     market_open, _ = get_market_status()
 
     with st.spinner("Analyzing PSX charts, liquidity & fundamentals..."):
-        try:
-            url = "https://psx.com.pk"
-            html_text = requests.get(url, headers=HEADERS, timeout=15).text
-            tables = pd.read_html(io.StringIO(html_text))
-            if not tables:
-                st.warning("Could not load Market Watch table from PSX.")
-                return
+        df, err = fetch_market_watch()
+        if df is None:
+            st.error(f"PSX Server Blocked/Timeout on Cloud: {err}")
+            st.info("Tip: PSX sometimes blocks US/EU cloud servers. Running locally on your laptop bypasses this block.")
+            return
 
-            df = pd.concat(tables, ignore_index=True)
-            df.columns = [str(c).strip().upper() for c in df.columns]
+        for col in ["LDCP", "OPEN", "HIGH", "LOW", "CURRENT", "VOLUME"]:
+            if col in df.columns:
+                df[col] = pd.to_numeric(df[col].astype(str).str.replace(",", ""), errors="coerce")
 
-            if "SYMBOL" not in df.columns:
-                st.warning("Unexpected table format on PSX Market Watch.")
-                return
+        if "CHANGE (%)" in df.columns:
+            df["CHANGE (%)"] = pd.to_numeric(df["CHANGE (%)"].astype(str).str.replace("%", ""), errors="coerce")
+        elif "LDCP" in df.columns and "CURRENT" in df.columns:
+            df["CHANGE (%)"] = ((df["CURRENT"] - df["LDCP"]) / df["LDCP"]) * 100
 
-            for col in ["LDCP", "OPEN", "HIGH", "LOW", "CURRENT", "VOLUME"]:
-                if col in df.columns:
-                    df[col] = pd.to_numeric(df[col].astype(str).str.replace(",", ""), errors="coerce")
+        active_df = (
+            df.dropna(subset=["CURRENT", "VOLUME"])
+            .query("VOLUME >= 100000")
+            .sort_values(by="VOLUME", ascending=False)
+            .head(80)
+        )
 
-            if "CHANGE (%)" in df.columns:
-                df["CHANGE (%)"] = pd.to_numeric(df["CHANGE (%)"].astype(str).str.replace("%", ""), errors="coerce")
-            elif "LDCP" in df.columns and "CURRENT" in df.columns:
-                df["CHANGE (%)"] = ((df["CURRENT"] - df["LDCP"]) / df["LDCP"]) * 100
+        results = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
+            futures = [executor.submit(analyze_stock_silently, row) for _, row in active_df.iterrows()]
+            for future in concurrent.futures.as_completed(futures):
+                res = future.result()
+                if res:
+                    results.append(res)
 
-            active_df = (
-                df.dropna(subset=["CURRENT", "VOLUME"])
-                .query("VOLUME >= 100000")
-                .sort_values(by="VOLUME", ascending=False)
-                .head(80)
-            )
-
-            results = []
-            with concurrent.futures.ThreadPoolExecutor(max_workers=10) as executor:
-                futures = [executor.submit(analyze_stock_silently, row) for _, row in active_df.iterrows()]
-                for future in concurrent.futures.as_completed(futures):
-                    res = future.result()
-                    if res:
-                        results.append(res)
-
-            if not results:
-                if market_open:
-                    st.info(f"[{now_str}] Watching live market... No breakout, sweep, or cap alert right now.")
-                else:
-                    st.info(f"[{now_str}] Market is closed. No breakout, sweep, or cap signals found in the last session's data.")
-                return
-
-            res_df = pd.DataFrame(results).sort_values(by=["Priority", "Volume"], ascending=[False, False])
-            session_date = res_df["Session Date"].iloc[0]
-
-            new_alerts = []
-            for _, r in res_df.iterrows():
-                alert_key = f"{r['Stock']}_{r['Signal']}_{session_date}"
-                if alert_key not in st.session_state.alerted_signals:
-                    st.session_state.alerted_signals.add(alert_key)
-                    new_alerts.append(f"{r['Stock']}: {r['Signal']}")
-
-            if new_alerts and market_open:
-                play_chime()
-                st.toast(new_alerts[0], icon="🚨")
-                for alert_msg in new_alerts:
-                    st.error(f"NEW LIVE ALERT ({now_str}) — {alert_msg}")
-
+        if not results:
             if market_open:
-                st.subheader(f"Live Signals ({now_str})")
+                st.info(f"[{now_str}] Watching live market... No breakout, sweep, or cap alert right now.")
             else:
-                st.subheader(f"Last Trading Session Signals ({session_date})")
+                st.info(f"[{now_str}] Market is closed. No breakout, sweep, or cap signals found in the last session's data.")
+            return
 
-            st.dataframe(
-                res_df[["Stock", "Price", "Change (%)", "Signal", "Session Date"]],
-                use_container_width=True,
-                hide_index=True,
-            )
+        res_df = pd.DataFrame(results).sort_values(by=["Priority", "Volume"], ascending=[False, False])
+        session_date = res_df["Session Date"].iloc[0]
 
-        except Exception as e:
-            st.error(f"Connection Error: {e}")
+        new_alerts = []
+        for _, r in res_df.iterrows():
+            alert_key = f"{r['Stock']}_{r['Signal']}_{session_date}"
+            if alert_key not in st.session_state.alerted_signals:
+                st.session_state.alerted_signals.add(alert_key)
+                new_alerts.append(f"{r['Stock']}: {r['Signal']}")
 
+        if new_alerts and market_open:
+            play_chime()
+            st.toast(new_alerts[0], icon="🚨")
+            for alert_msg in new_alerts:
+                st.error(f"NEW LIVE ALERT ({now_str}) — {alert_msg}")
 
-@st.fragment(run_every=30)
-def auto_scanner_fragment():
-    execute_scan()
-
-
-if auto_scan:
-    auto_scanner_fragment()
-elif st.button("Scan Signals Now", use_container_width=True):
-    execute_scan()
+        if market_open:
+            st.subheader(f"Live Signals ({now_str})")
+        else:
