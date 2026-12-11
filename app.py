@@ -79,7 +79,6 @@ def play_chime():
     components.html(js_code, height=0)
 
 def fetch_market_watch():
-    """Tries primary PSX Data Portal first, then falls back to main PSX Market Summary."""
     urls = [
         "https://psx.com.pk",
         "https://psx.com.pk",
@@ -259,3 +258,6 @@ def execute_scan():
         if market_open:
             st.subheader(f"Live Signals ({now_str})")
         else:
+            st.subheader(f"Last Trading Session Signals ({session_date})")
+
+        st.dataframe(
