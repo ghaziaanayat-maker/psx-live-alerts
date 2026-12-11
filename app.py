@@ -145,9 +145,7 @@ def check_fundamentals_safe(symbol):
 
 
 def analyze_past_eod_sessions(row, days):
-    """Analyzes historical daily candles over past N trading sessions."""
     sym = str(row["SYMBOL"]).strip().split()[0]
-    curr = row["CURRENT"]
     vol = int(row["VOLUME"])
 
     try:
@@ -157,7 +155,6 @@ def analyze_past_eod_sessions(row, days):
         if not records or len(records) < days + 2:
             return None
 
-        # PSX EOD format: [timestamp, open, high, low, close, volume] or [timestamp, close, volume]
         if len(records[0]) >= 6:
             df_eod = pd.DataFrame(records, columns=["time", "open", "high", "low", "close", "vol"])
         else:
@@ -262,3 +259,6 @@ def analyze_intraday_session(row):
                     signal_label = "High Chance of LOWER CAP (Heavy Selling)"
                     priority = 5
                 elif last_candle["low"] < prev_low and curr > prev_low and curr >= vwap:
+                    signal_label = "Liquidity Sweep Completed (Likely to Reverse Up)"
+                    priority = 4
+                elif curr >= prev_high * 0.996 and curr >= vwap and change_pct > 1.0:
