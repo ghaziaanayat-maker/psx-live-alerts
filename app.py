@@ -260,4 +260,4 @@ def execute_scan():
         else:
             st.subheader(f"Last Trading Session Signals ({session_date})")
 
-        st.dataframe(
+        st.dataframe()
